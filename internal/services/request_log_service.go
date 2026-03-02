@@ -21,6 +21,7 @@ const (
 	RequestLogCachePrefix    = "request_log:"
 	PendingLogKeysSet        = "pending_log_keys"
 	DefaultLogFlushBatchSize = 200
+	DefaultLogBufferSize      = 1000
 )
 
 // RequestLogService is responsible for managing request logs.
@@ -29,6 +30,7 @@ type RequestLogService struct {
 	store           store.Store
 	settingsManager *config.SystemSettingsManager
 	stopChan        chan struct{}
+	logChan         chan *models.RequestLog
 	wg              sync.WaitGroup
 	ticker          *time.Ticker
 }
@@ -40,13 +42,46 @@ func NewRequestLogService(db *gorm.DB, store store.Store, sm *config.SystemSetti
 		store:           store,
 		settingsManager: sm,
 		stopChan:        make(chan struct{}),
+		logChan:         make(chan *models.RequestLog, DefaultLogBufferSize),
 	}
 }
 
-// Start initializes the service and starts the periodic flush routine
+// Start initializes the service and starts the background log worker
 func (s *RequestLogService) Start() {
 	s.wg.Add(1)
+	go s.logWorker()
+}
+
+// StartFlushLoop starts the periodic flush routine (Master node only)
+func (s *RequestLogService) StartFlushLoop() {
+	s.wg.Add(1)
 	go s.runLoop()
+}
+
+func (s *RequestLogService) logWorker() {
+	defer s.wg.Done()
+	for {
+		select {
+		case log, ok := <-s.logChan:
+			if !ok {
+				return
+			}
+			s.processLog(log)
+		case <-s.stopChan:
+			// Process remaining logs in channel
+			for {
+				select {
+				case log, ok := <-s.logChan:
+					if !ok {
+						return
+					}
+					s.processLog(log)
+				default:
+					return
+				}
+			}
+		}
+	}
 }
 
 func (s *RequestLogService) runLoop() {
@@ -100,15 +135,34 @@ func (s *RequestLogService) Stop(ctx context.Context) {
 	}
 }
 
-// Record logs a request to the database and cache
+// Record logs a request to the database and cache asynchronously
 func (s *RequestLogService) Record(log *models.RequestLog) error {
 	log.ID = uuid.NewString()
 	log.Timestamp = time.Now()
 
+	select {
+	case s.logChan <- log:
+		return nil
+	default:
+		return fmt.Errorf("request log channel full, dropping log")
+	}
+}
+
+// processLog performs the actual logging logic
+func (s *RequestLogService) processLog(log *models.RequestLog) {
+	var err error
 	if s.settingsManager.GetSettings().RequestLogWriteIntervalMinutes == 0 {
-		return s.writeLogsToDB([]*models.RequestLog{log})
+		err = s.writeLogsToDB([]*models.RequestLog{log})
+	} else {
+		err = s.writeToCache(log)
 	}
 
+	if err != nil {
+		logrus.Errorf("Failed to process request log: %v", err)
+	}
+}
+
+func (s *RequestLogService) writeToCache(log *models.RequestLog) error {
 	cacheKey := RequestLogCachePrefix + log.ID
 
 	logBytes, err := json.Marshal(log)

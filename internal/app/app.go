@@ -123,13 +123,16 @@ func (a *App) Start() error {
 		logrus.Debug("API keys loaded into Redis cache by master.")
 
 		// 仅 Master 节点启动的服务
-		a.requestLogService.Start()
+		a.requestLogService.StartFlushLoop()
 		a.logCleanupService.Start()
 		a.cronChecker.Start()
 	} else {
 		logrus.Info("Starting as Slave Node.")
 		a.settingsManager.Initialize(a.storage, a.groupManager, a.configManager.IsMaster())
 	}
+
+	// 所有节点启动请求日志 Worker (异步记录)
+	a.requestLogService.Start()
 
 	// 显示配置并启动所有后台服务
 	a.configManager.DisplayServerConfig()
@@ -185,13 +188,13 @@ func (a *App) Stop(ctx context.Context) {
 	stoppableServices := []func(context.Context){
 		a.groupManager.Stop,
 		a.settingsManager.Stop,
+		a.requestLogService.Stop,
 	}
 
 	if serverConfig.IsMaster {
 		stoppableServices = append(stoppableServices,
 			a.cronChecker.Stop,
 			a.logCleanupService.Stop,
-			a.requestLogService.Stop,
 		)
 	}
 
