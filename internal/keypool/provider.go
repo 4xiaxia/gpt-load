@@ -358,11 +358,9 @@ func (p *KeyProvider) RemoveKeys(groupID uint, keyValues []string) (int64, error
 		}
 		deletedCount = result.RowsAffected
 
-		for _, key := range keysToDelete {
-			if err := p.removeKeyFromStore(key.ID, key.GroupID); err != nil {
-				logrus.WithFields(logrus.Fields{"keyID": key.ID, "error": err}).Error("Failed to remove key from store after DB deletion, rolling back transaction")
-				return err
-			}
+		if err := p.removeKeysFromStoreBatch(groupID, keysToDelete); err != nil {
+			logrus.WithFields(logrus.Fields{"groupID": groupID, "error": err}).Error("Failed to remove keys from store after DB deletion, rolling back transaction")
+			return err
 		}
 
 		return nil
@@ -506,11 +504,9 @@ func (p *KeyProvider) removeKeysByStatus(groupID uint, status ...string) (int64,
 		}
 		removedCount = result.RowsAffected
 
-		for _, key := range keysToRemove {
-			if err := p.removeKeyFromStore(key.ID, key.GroupID); err != nil {
-				logrus.WithFields(logrus.Fields{"keyID": key.ID, "error": err}).Error("Failed to remove key from store after DB deletion, rolling back transaction")
-				return err
-			}
+		if err := p.removeKeysFromStoreBatch(groupID, keysToRemove); err != nil {
+			logrus.WithFields(logrus.Fields{"groupID": groupID, "error": err}).Error("Failed to remove keys from store after DB deletion, rolling back transaction")
+			return err
 		}
 		return nil
 	})
@@ -537,14 +533,17 @@ func (p *KeyProvider) RemoveKeysFromStore(groupID uint, keyIDs []uint) error {
 	}
 
 	// 第二步：批量删除所有相关的key hash
-	for _, keyID := range keyIDs {
-		keyHashKey := fmt.Sprintf("key:%d", keyID)
-		if err := p.store.Delete(keyHashKey); err != nil {
-			logrus.WithFields(logrus.Fields{
-				"keyID": keyID,
-				"error": err,
-			}).Error("Failed to delete key hash")
-		}
+	keyHashKeys := make([]string, len(keyIDs))
+	for i, keyID := range keyIDs {
+		keyHashKeys[i] = fmt.Sprintf("key:%d", keyID)
+	}
+
+	if err := p.store.Del(keyHashKeys...); err != nil {
+		logrus.WithFields(logrus.Fields{
+			"groupID":  groupID,
+			"keyCount": len(keyIDs),
+			"error":    err,
+		}).Error("Failed to batch delete key hashes from store")
 	}
 
 	logrus.WithFields(logrus.Fields{
@@ -574,6 +573,30 @@ func (p *KeyProvider) addKeyToStore(key *models.APIKey) error {
 			return fmt.Errorf("failed to LPush key %d to group %d: %w", key.ID, key.GroupID, err)
 		}
 	}
+	return nil
+}
+
+// removeKeysFromStoreBatch is a helper to remove multiple keys from the cache.
+func (p *KeyProvider) removeKeysFromStoreBatch(groupID uint, keys []models.APIKey) error {
+	if len(keys) == 0 {
+		return nil
+	}
+
+	activeKeysListKey := fmt.Sprintf("group:%d:active_keys", groupID)
+	keyHashKeys := make([]string, len(keys))
+
+	for i, key := range keys {
+		// LRem is called individually because the Store interface doesn't support batch LRem.
+		if err := p.store.LRem(activeKeysListKey, 0, key.ID); err != nil {
+			logrus.WithFields(logrus.Fields{"keyID": key.ID, "groupID": groupID, "error": err}).Error("Failed to LRem key from active list")
+		}
+		keyHashKeys[i] = fmt.Sprintf("key:%d", key.ID)
+	}
+
+	if err := p.store.Del(keyHashKeys...); err != nil {
+		return fmt.Errorf("failed to batch delete key hashes for group %d: %w", groupID, err)
+	}
+
 	return nil
 }
 
